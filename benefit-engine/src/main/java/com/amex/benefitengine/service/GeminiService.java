@@ -2,6 +2,9 @@ package com.amex.benefitengine.service;
 
 import com.amex.benefitengine.model.BenefitRule;
 import com.amex.benefitengine.model.Transaction;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -11,117 +14,113 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 
 @Service
+@RequiredArgsConstructor
 @Slf4j
 public class GeminiService {
 
-    @Value("${gemini.api.key}")
+    private final ObjectMapper objectMapper;
+
+    @Value("${gemini.api.key:}")
     private String apiKey;
 
     private static final String GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent";
 
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(10))
+            .build();
+
     public GeminiResponse generateJustificationAndDraft(Transaction tx, BenefitRule rule) {
+        if (apiKey == null || apiKey.isBlank()) {
+            log.info("GEMINI_API_KEY is not configured; using deterministic fallback for rule {}", rule.getId());
+            return defaultResponse(tx, rule);
+        }
+
         String prompt = String.format(
-            "You are an automated claims assistant for a credit card company. " +
-            "A customer made a purchase of $%.2f at %s on %s. " +
-            "This purchase qualifies for the '%s' benefit because it is in the '%s' category and meets the criteria (min $%.2f, within %d days). " +
-            "Generate a JSON response with exactly two fields: 'justificationText' (a friendly, 1-2 sentence explanation to the user about why this transaction qualifies) and 'claimDraft'. " +
-            "For 'claimDraft', generate a short, formal paragraph that pre-fills a claim form. It must ONLY contain verified facts (merchant, date, amount, applicable policy). Do NOT invent or assert that the item was damaged or lost. Instead, leave a clear placeholder bracketed like [Describe what happened to the item here] so the user can fill it in. " +
-            "Do not include any markdown formatting like ```json in the output, return just the raw JSON object.",
-            tx.getAmount(), tx.getMerchantName(), tx.getTransactionDate().toString(),
-            rule.getBenefitType(), rule.getTargetCategory(), rule.getMinAmount(), rule.getMaxDaysSinceTransaction()
+                "You are an automated claims assistant for a credit card company. " +
+                "A customer made a purchase of $%.2f at %s on %s. " +
+                "This purchase qualifies for '%s' in category '%s' (min $%.2f, within %d days). " +
+                "Return raw JSON (no markdown fences) with string fields 'justificationText' and 'claimDraft'. " +
+                "Include only verified facts and leave [Describe what happened to the item here] in 'claimDraft'.",
+                tx.getAmount(), tx.getMerchantName(), tx.getTransactionDate(),
+                rule.getBenefitType(), rule.getTargetCategory(), rule.getMinAmount(), rule.getMaxDaysSinceTransaction()
         );
 
-        String requestBody = "{\"contents\":[{\"parts\":[{\"text\":\"" + prompt.replace("\"", "\\\"").replace("\n", " ") + "\"}]}]}";
-
         try {
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(10))
-                    .build();
-
+            // Serialize request with Jackson so quotes/newlines in merchant names cannot break JSON.
+            String requestBody = objectMapper.writeValueAsString(
+                    Map.of("contents", List.of(Map.of("parts", List.of(Map.of("text", prompt)))))
+            );
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(GEMINI_API_URL + "?key=" + apiKey))
                     .header("Content-Type", "application/json")
+                    .timeout(Duration.ofSeconds(15))
                     .POST(HttpRequest.BodyPublishers.ofString(requestBody))
                     .build();
-
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) {
-                // Extremely simple manual parsing for hackathon speed without importing Jackson manually
-                String body = response.body();
-                String contentText = extractTextFromGeminiResponse(body);
-                
-                // ContentText should be a JSON string like {"justificationText": "...", "claimDraft": "..."}
-                return parseGeminiJson(contentText);
-            } else {
-                log.error("Gemini API Error: {} - {}", response.statusCode(), response.body());
-                return defaultResponse(rule);
+                return parseGeminiJson(extractTextFromGeminiResponse(response.body()), tx, rule);
             }
-
+            log.error("Gemini API returned HTTP {}", response.statusCode());
+            return defaultResponse(tx, rule);
         } catch (Exception e) {
             log.error("Failed to call Gemini API", e);
-            return defaultResponse(rule);
+            return defaultResponse(tx, rule);
         }
     }
 
-    private String extractTextFromGeminiResponse(String responseBody) {
-        // Very basic extraction of the text part from Gemini response
-        // In production, use Jackson Object Mapper
+    private String extractTextFromGeminiResponse(String responseBody) throws Exception {
+        JsonNode root = objectMapper.readTree(responseBody);
+        JsonNode textNode = root.path("candidates").path(0).path("content").path("parts").path(0).path("text");
+        if (textNode.isMissingNode() || !textNode.isTextual()) {
+            return "{}";
+        }
+        String trimmed = textNode.asText().trim();
+        if (trimmed.startsWith("```")) {
+            int firstNewline = trimmed.indexOf('\n');
+            if (firstNewline > -1) trimmed = trimmed.substring(firstNewline + 1);
+            int closingFence = trimmed.lastIndexOf("```");
+            if (closingFence > -1) trimmed = trimmed.substring(0, closingFence);
+        }
+        return trimmed.trim();
+    }
+
+    private GeminiResponse parseGeminiJson(String json, Transaction tx, BenefitRule rule) {
+        GeminiResponse fallback = defaultResponse(tx, rule);
         try {
-            int textIndex = responseBody.indexOf("\"text\": \"");
-            if (textIndex > -1) {
-                int start = textIndex + 9;
-                int end = responseBody.indexOf("\"", start);
-                // Unescape newlines and quotes
-                String text = responseBody.substring(start, end)
-                        .replace("\\n", "")
-                        .replace("\\\"", "\"");
-                return text;
-            }
+            JsonNode node = objectMapper.readTree(json);
+            String justification = node.path("justificationText").asText("").trim();
+            String draft = node.path("claimDraft").asText("").trim();
+            GeminiResponse result = new GeminiResponse();
+            result.setJustificationText(justification.isEmpty() ? fallback.getJustificationText() : justification);
+            result.setClaimDraft(draft.isEmpty() ? fallback.getClaimDraft() : draft);
+            return result;
         } catch (Exception e) {
-            log.warn("Error parsing Gemini raw response");
+            log.warn("Error parsing Gemini JSON payload; using fallback response", e);
+            return fallback;
         }
-        return "{}";
     }
 
-    private GeminiResponse parseGeminiJson(String json) {
-        GeminiResponse result = new GeminiResponse();
-        try {
-            // Very naive JSON parsing for the hackathon MVP
-            int justStart = json.indexOf("\"justificationText\":") + 20;
-            int justEnd = json.indexOf("\",", justStart);
-            if (justEnd > -1) {
-                result.setJustificationText(json.substring(justStart, justEnd).replace("\"", "").trim());
-            }
-
-            int draftStart = json.indexOf("\"claimDraft\":") + 13;
-            int draftEnd = json.lastIndexOf("\"");
-            if (draftEnd > -1) {
-                result.setClaimDraft(json.substring(draftStart, draftEnd).replace("\"", "").trim());
-            }
-        } catch (Exception e) {
-            log.warn("Error parsing Gemini JSON object");
-        }
-        
-        if (result.getJustificationText() == null) result.setJustificationText("Candidate for: Purchase Protection");
-        if (result.getClaimDraft() == null) result.setClaimDraft("I am filing a claim under my Purchase Protection benefit...");
-        
-        return result;
-    }
-
-    private GeminiResponse defaultResponse(BenefitRule rule) {
+    private GeminiResponse defaultResponse(Transaction tx, BenefitRule rule) {
         GeminiResponse res = new GeminiResponse();
-        res.setJustificationText("Candidate for: " + rule.getBenefitType() + " (LLM unavailable)");
-        res.setClaimDraft("Please provide details for your " + rule.getBenefitType() + " claim.");
+        res.setJustificationText(String.format(
+                "Your $%.2f purchase at %s qualifies for %s (%s category, minimum $%.2f within %d days).",
+                tx.getAmount(), tx.getMerchantName(), rule.getBenefitType(),
+                rule.getTargetCategory(), rule.getMinAmount(), rule.getMaxDaysSinceTransaction()
+        ));
+        res.setClaimDraft(String.format(
+                "I am filing a %s claim for my purchase at %s on %s in the amount of $%.2f.\n\n[Describe what happened to the item here]",
+                rule.getBenefitType(), tx.getMerchantName(), tx.getTransactionDate(), tx.getAmount()
+        ));
         return res;
     }
 
     public static class GeminiResponse {
         private String justificationText;
         private String claimDraft;
-
         public String getJustificationText() { return justificationText; }
         public void setJustificationText(String justificationText) { this.justificationText = justificationText; }
         public String getClaimDraft() { return claimDraft; }
