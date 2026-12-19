@@ -27,7 +27,11 @@ public class GeminiService {
     @Value("${gemini.api.key:}")
     private String apiKey;
 
-    private static final String GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent";
+    // Configurable via GEMINI_MODEL so retired models can be upgraded without code changes.
+    @Value("${gemini.model:gemini-2.5-flash}")
+    private String geminiModel;
+
+    private static final String GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models/";
 
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
@@ -54,8 +58,10 @@ public class GeminiService {
             String requestBody = objectMapper.writeValueAsString(
                     Map.of("contents", List.of(Map.of("parts", List.of(Map.of("text", prompt)))))
             );
+            String activeModel = (geminiModel == null || geminiModel.isBlank()) ? "gemini-2.5-flash" : geminiModel.trim();
+            String apiUrl = GEMINI_API_BASE_URL + activeModel + ":generateContent";
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(GEMINI_API_URL + "?key=" + apiKey))
+                    .uri(URI.create(apiUrl + "?key=" + apiKey))
                     .header("Content-Type", "application/json")
                     .timeout(Duration.ofSeconds(15))
                     .POST(HttpRequest.BodyPublishers.ofString(requestBody))

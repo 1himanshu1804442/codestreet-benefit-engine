@@ -1,5 +1,7 @@
 # CodeStreet 2026 - Card Benefit Activation Engine
 
+[![CI](https://github.com/1himanshu1804442/codestreet-benefit-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/1himanshu1804442/codestreet-benefit-engine/actions/workflows/ci.yml)
+
 A hackathon prototype that evaluates credit card transactions against configurable benefit rules (e.g., Purchase Protection), generates plain-language justifications and pre-filled claim drafts via the Gemini API, and displays detected benefits in a React dashboard.
 
 ## Repository Structure
